@@ -1,0 +1,306 @@
+#!/bin/sh
+
+# Environment variables
+: "${LUVWALL_CONFIG:=${XDG_CONFIG_HOME:-$HOME/.config}/luvwall.conf}"
+[ -f "$LUVWALL_CONFIG" ] && . "$LUVWALL_CONFIG"
+
+: "${wallpaper_setter:=xwallpaper --zoom}"
+: "${wall_save_dir:=${XDG_PICTURES_DIR:-$HOME/Pictures}}"
+: "${useragent:=Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0}"
+: "${cachedir:=${TMPDIR:-/tmp}/luvwall}"
+: "${last_wall:=${XDG_CACHE_HOME:-$HOME/.cache}/luvwall_last}"
+
+timeout=30
+confdir="${XDG_CONFIG_HOME:-$HOME/.config}"
+[ -d "$cachedir" ] || mkdir -p "$cachedir"
+wallpaper="${cachedir}/wallpaper"
+
+: "${topics:=nature night space anime cyberpunk minimalist}"
+: "${random_source:=wallhaven unsplash reddit bing nasa_random picsum pixabay pexels deviantart}"
+
+die() {
+    printf '\033[1;31mERR: %s\033[0m\n' "$1" >&2
+    exit 1
+}
+
+pick_topic() {
+    search=$(printf '%s\n' $topics | shuf -n 1)
+}
+
+wallpaper_prog_cmd() {
+    $wallpaper_setter "$wallpaper"
+    mkdir -p "${last_wall%/*}"
+    cp -f "$wallpaper" "$last_wall" 2>/dev/null
+}
+
+save_cmd() {
+    [ -f "$last_wall" ] || die "No active wallpaper found to save."
+    mkdir -p "$wall_save_dir"
+    dest="${wall_save_dir}/wallpaper_$(date +%Y%m%d_%H%M%S).${wall_ext:-jpg}"
+    if cp -f "$last_wall" "$dest"; then
+        command -v notify-send >/dev/null 2>&1 && notify-send -u low -t 2500 "Saved to $dest" 2>/dev/null
+        printf 'Saved to %s\n' "$dest"
+    else
+        die "Could not save wallpaper to $dest"
+    fi
+}
+
+fijo() {
+    [ -f "$last_wall" ] || die "No cached wallpaper found at $last_wall"
+    wallpaper="$last_wall"
+    type_check
+    wallpaper_prog_cmd
+}
+
+reddit() {
+    sort="hot"
+    if [ -n "$search" ]; then
+        sub="$search"
+    else
+        [ -f "${confdir}/subreddits" ] || die "Create ${confdir}/subreddits (one subreddit per line) or pass -r <subreddit>"
+        sub=$(grep -vE '^[[:space:]]*(#|$)' "${confdir}/subreddits" | shuf -n 1 | tr -d '[:space:]')
+    fi
+
+    url="https://www.reddit.com/r/${sub}/${sort}/.json?raw_json=1&limit=50"
+    img_url=$(curl -fsSL -m "$timeout" -A "$useragent" "$url" \
+        | jq -r '.data.children[].data | select(.post_hint == "image" and (.over_18 | not)) | .url_overridden_by_dest // .preview.images[0].source.url' \
+        | shuf -n 1)
+
+    [ -n "$img_url" ] || die "No valid images found in r/$sub"
+    curl -fsSL -m "$timeout" -A "$useragent" "$img_url" -o "$wallpaper" || die "Failed downloading from Reddit"
+}
+
+picsum() {
+    w="${width:-1920}"
+    h="${height:-1080}"
+    curl -fsSL -m "$timeout" -A "$useragent" "https://picsum.photos/${w}/${h}" -o "$wallpaper" || die "Failed downloading from Picsum"
+}
+
+unsplash() {
+    [ -n "$unsplash_api" ] || die "unsplash_api not set in $LUVWALL_CONFIG"
+    [ -z "$search" ] && pick_topic
+    img_url=$(curl -fsSL -m "$timeout" -H "Authorization: Client-ID $unsplash_api" \
+        "https://api.unsplash.com/photos/random?query=${search}&orientation=landscape" \
+        | jq -r '.urls.full // .urls.regular // empty')
+    [ -n "$img_url" ] || die "No Unsplash results for: $search"
+    curl -fsSL -m "$timeout" "$img_url" -o "$wallpaper" || die "Failed downloading from Unsplash"
+}
+
+deviantart() {
+    [ -n "$deviantart_client_id" ] && [ -n "$deviantart_client_secret" ] || \
+        die "Set deviantart_client_id and deviantart_client_secret in $LUVWALL_CONFIG"
+
+    access_token=$(curl -fsSL -m "$timeout" -d "grant_type=client_credentials&client_id=${deviantart_client_id}&client_secret=${deviantart_client_secret}" \
+        "https://www.deviantart.com/oauth2/token" | jq -r '.access_token // empty')
+    [ -n "$access_token" ] || die "DeviantArt authentication failed"
+
+    if [ -n "$search" ]; then
+        api="https://www.deviantart.com/api/v1/oauth2/browse/popular?q=${search}&limit=50&timerange=alltime"
+    else
+        da_topics="drawings-and-paintings fan-art science-fiction traditional-art street-photography street-art pixel-art wallpaper digital-art photo-manipulation fractal game-art fantasy 3d"
+        rand=$(printf '%s\n' $da_topics | shuf -n 1)
+        api="https://www.deviantart.com/api/v1/oauth2/browse/topic?limit=24&topic=${rand}"
+    fi
+
+    img_url=$(curl -fsSL -m "$timeout" -H "Authorization: Bearer ${access_token}" "$api" \
+        | jq -r '.results[].content.src // empty' | shuf -n 1)
+    [ -n "$img_url" ] || die "No images returned from DeviantArt"
+    curl -fsSL -m "$timeout" -A "$useragent" "$img_url" -o "$wallpaper" || die "Failed downloading from DeviantArt"
+}
+
+nasa_image() {
+    if [ "$link" = "nasa_random" ]; then
+        start_ts=$(date -d "${nasa_start_date:-2000-01-01}" '+%s' 2>/dev/null || printf '946684800')
+        end_ts=$(date '+%s')
+        day=$(shuf -n 1 -i "${start_ts}-${end_ts}" | xargs -I{} date -d '@{}' '+%Y-%m-%d')
+        printf 'NASA APOD date: %s\n' "$day"
+        query_date="&date=${day}"
+    else
+        query_date=""
+    fi
+
+    img_url=$(curl -fsSL -m "$timeout" "https://api.nasa.gov/planetary/apod?api_key=${nasa_api:-DEMO_KEY}${query_date}" \
+        | jq -r 'select(.media_type == "image") | (.hdurl // .url) // empty')
+    [ -n "$img_url" ] || die "NASA APOD for this date is a video or unavailable"
+    curl -fsSL -m "$timeout" "$img_url" -o "$wallpaper" || die "Failed downloading NASA image"
+}
+
+wallhaven() {
+    [ -z "$search" ] && pick_topic
+    res="${width:-1920}x${height:-1080}"
+    api_base="https://wallhaven.cc/api/v1/search?q=${search}&atleast=${res}&ratios=16x9&purity=100"
+
+    total_pages=$(curl -fsSL -m "$timeout" "$api_base" | jq -r '.meta.last_page // 1')
+    [ "${total_pages:-0}" -lt 1 ] && die "No Wallhaven results for: $search"
+    random_page=$(shuf -i "1-${total_pages}" -n 1)
+
+    img_url=$(curl -fsSL -m "$timeout" "${api_base}&page=${random_page}" \
+        | jq -r '.data[].path // empty' | shuf -n 1)
+    [ -n "$img_url" ] || die "Failed parsing Wallhaven results"
+    curl -fsSL -m "$timeout" -A "$useragent" "$img_url" -o "$wallpaper" || die "Failed downloading from Wallhaven"
+}
+
+pixabay() {
+    [ -n "$pixabay_api" ] || die "pixabay_api not set in $LUVWALL_CONFIG"
+    [ -z "$search" ] && pick_topic
+    api_base="https://pixabay.com/api/?key=${pixabay_api}&q=${search}&image_type=photo&orientation=horizontal"
+
+    total_images=$(curl -fsSL -m "$timeout" "$api_base" | jq -r '.totalHits // 0')
+    [ "${total_images:-0}" -lt 1 ] && die "No Pixabay results for: $search"
+    max_page=$((total_images / 20))
+    [ "$max_page" -lt 1 ] && max_page=1
+    [ "$max_page" -gt 25 ] && max_page=25
+    random_page=$(shuf -i "1-${max_page}" -n 1)
+
+    img_url=$(curl -fsSL -m "$timeout" "${api_base}&page=${random_page}" \
+        | jq -r '.hits[].largeImageURL // empty' | shuf -n 1)
+    [ -n "$img_url" ] || die "Failed parsing Pixabay results"
+    curl -fsSL -m "$timeout" "$img_url" -o "$wallpaper" || die "Failed downloading from Pixabay"
+}
+
+pexels() {
+    [ -n "$pexels_api" ] || die "pexels_api not set in $LUVWALL_CONFIG"
+    [ -z "$search" ] && pick_topic
+    api_base="https://api.pexels.com/v1/search?query=${search}&orientation=landscape"
+
+    total_results=$(curl -fsSL -m "$timeout" -A "$useragent" -H "Authorization: $pexels_api" "$api_base" \
+        | jq -r '.total_results // 0')
+    [ "${total_results:-0}" -lt 1 ] && die "No Pexels results for: $search"
+    total_pages=$((total_results / 15))
+    [ "$total_pages" -lt 1 ] && total_pages=1
+    [ "$total_pages" -gt 50 ] && total_pages=50
+    random_page=$(shuf -i "1-${total_pages}" -n 1)
+
+    img_url=$(curl -fsSL -m "$timeout" -A "$useragent" -H "Authorization: $pexels_api" "${api_base}&page=${random_page}" \
+        | jq -r '.photos[].src.large2x // empty' | shuf -n 1)
+    [ -n "$img_url" ] || die "Failed parsing Pexels results"
+    curl -fsSL -m "$timeout" -A "$useragent" "$img_url" -o "$wallpaper" || die "Failed downloading from Pexels"
+}
+
+bing() {
+    img_path=$(curl -fsSL -m "$timeout" "https://www.bing.com/HPImageArchive.aspx?format=js&idx=0&n=${bing_day:-8}&mkt=en-US" \
+        | jq -r '.images[].url // empty' | shuf -n 1)
+    [ -n "$img_path" ] || die "Failed getting Bing image"
+    curl -fsSL -m "$timeout" "https://www.bing.com${img_path}" -o "$wallpaper" || die "Failed downloading Bing image"
+}
+
+type_check() {
+    [ -s "$wallpaper" ] || die "Downloaded file is empty!"
+    imageType=$(file -b --mime-type "$wallpaper")
+    case "$imageType" in
+        image/jpeg) wall_ext="jpg" ;;
+        image/png)  wall_ext="png" ;;
+        image/webp) wall_ext="webp" ;;
+        image/gif)  wall_ext="gif" ;;
+        image/bmp)  wall_ext="bmp" ;;
+        *)          die "Downloaded file is not a valid image ($imageType)" ;;
+    esac
+}
+
+select_local_random_wallpaper() {
+    [ -d "$wallpaper_dir" ] || die "Directory not found: $wallpaper_dir"
+    wallpaper=$(find "$wallpaper_dir" -type f \( -iname "*.jpg" -o -iname "*.jpeg" -o -iname "*.png" -o -iname "*.webp" \) | shuf -n 1)
+    [ -n "$wallpaper" ] || die "No images found in $wallpaper_dir"
+}
+
+pywal_cmd() {
+    if [ -n "$pywall" ]; then
+        command -v wal >/dev/null 2>&1 || die "pywal (wal) is not installed"
+        wal -c
+        wal -i "$wallpaper" -n -q ${light:+"$light"}
+        command -v alacritty_change >/dev/null 2>&1 && alacritty_change
+    fi
+}
+
+pick_available_random_source() {
+    valid_sources=""
+    for src in $random_source; do
+        case "$src" in
+            unsplash)   [ -n "$unsplash_api" ] || continue ;;
+            pixabay)    [ -n "$pixabay_api" ] || continue ;;
+            pexels)     [ -n "$pexels_api" ] || continue ;;
+            deviantart) [ -n "$deviantart_client_id" ] && [ -n "$deviantart_client_secret" ] || continue ;;
+        esac
+        valid_sources="${valid_sources}${valid_sources:+ }${src}"
+    done
+    [ -n "$valid_sources" ] || valid_sources="wallhaven"
+    printf '%s\n' $valid_sources | shuf -n 1
+}
+
+usage() {
+    cat << EOF
+Usage: ${0##*/} [options]
+  -A              Random image from available sources (skips sources without API key)
+  -s <query>      Search term (defaults to Wallhaven if passed alone)
+  -w [query]      Wallhaven (default source, no API key required)
+  -U [query]      Unsplash API (requires unsplash_api in luvwall.conf)
+  -r [subreddit]  Reddit (uses ~/.config/subreddits if query omitted)
+  -b              Bing image of the day
+  -n              NASA Astronomy Picture of the Day
+  -N              NASA random historical APOD
+  -u              Picsum random photo
+  -p [query]      Pixabay (requires pixabay_api in luvwall.conf)
+  -x [query]      Pexels (requires pexels_api in luvwall.conf)
+  -a [query]      DeviantArt (requires client_id/secret in luvwall.conf)
+  -d <dir>        Random wallpaper from local directory
+  -l <url>        Set wallpaper directly from URL
+  -H <height>     Desired image height (default: 1080)
+  -W <width>      Desired image width (default: 1920)
+  -P              Generate color scheme with pywal
+  -L              Generate light color scheme with pywal
+  -S              Save current wallpaper to $wall_save_dir
+  -e              Restore last wallpaper
+EOF
+    exit 2
+}
+
+encode_query() {
+    printf '%s' "$1" | tr ' ' '+'
+}
+
+while getopts 'AeSLPbnNuUw:r:p:x:a:s:d:l:H:W:h' o; do
+    case "$o" in
+        e) fijo; exit 0 ;;
+        S) save_cmd; exit 0 ;;
+        s) search=$(encode_query "$OPTARG") ;;
+        H) height="$OPTARG" ;;
+        W) width="$OPTARG" ;;
+        l) link="link"; search="$OPTARG" ;;
+        r) link="reddit"; [ -n "$OPTARG" ] && search=$(encode_query "$OPTARG") ;;
+        a) link="deviantart"; [ -n "$OPTARG" ] && search=$(encode_query "$OPTARG") ;;
+        p) link="pixabay"; [ -n "$OPTARG" ] && search=$(encode_query "$OPTARG") ;;
+        x) link="pexels"; [ -n "$OPTARG" ] && search=$(encode_query "$OPTARG") ;;
+        w) link="wallhaven"; [ -n "$OPTARG" ] && search=$(encode_query "$OPTARG") ;;
+        U) link="unsplash"; [ -n "$OPTARG" ] && search=$(encode_query "$OPTARG") ;;
+        L) pywall=true; light="-l" ;;
+        P) pywall=true ;;
+        d) wallpaper_dir="$OPTARG"; link="local" ;;
+        n) link="nasa" ;;
+        N) link="nasa_random" ;;
+        b) link="bing" ;;
+        u) link="picsum" ;;
+        A) link=$(pick_available_random_source); printf 'Source: %s\n' "$link" ;;
+        *) usage ;;
+    esac
+done
+
+shift $((OPTIND - 1))
+
+case "$link" in
+    local)      select_local_random_wallpaper ;;
+    reddit)     reddit ;;
+    deviantart) deviantart ;;
+    wallhaven)  wallhaven ;;
+    unsplash)   unsplash ;;
+    pexels)     pexels ;;
+    pixabay)    pixabay ;;
+    bing)       bing ;;
+    nasa*)      nasa_image ;;
+    picsum)     picsum ;;
+    link)       curl -fsSL -m "$timeout" -A "$useragent" "$search" -o "$wallpaper" || die "Failed downloading $search" ;;
+    *)          wallhaven ;;
+esac
+
+type_check
+wallpaper_prog_cmd
+pywal_cmd
